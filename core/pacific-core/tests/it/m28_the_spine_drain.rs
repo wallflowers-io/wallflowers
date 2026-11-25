@@ -192,19 +192,21 @@ async fn cut_at_the_walk(relay: &str) -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let upstream = relay.to_string();
+    // Shared by every connection: the link resends once on a fresh session, and the cut holds there too.
+    let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(async move {
         while let Ok((tcp, _)) = l.accept().await {
-            let upstream = upstream.clone();
+            let (upstream, committed) = (upstream.clone(), committed.clone());
             tokio::spawn(async move {
                 let Ok(client) = tokio_tungstenite::accept_async(tcp).await else { return };
                 let Ok((server, _)) = tokio_tungstenite::connect_async(upstream.as_str()).await else { return };
                 let ((mut c_tx, mut c_rx), (mut s_tx, mut s_rx)) = (client.split(), server.split());
                 let up = async {
-                    let mut committed = false;
+                    use std::sync::atomic::Ordering::SeqCst;
                     while let Some(Ok(m)) = c_rx.next().await {
                         match m.to_text().ok().and_then(|t| pacific_wire::Frame::from_json(t).ok()) {
-                            Some(pacific_wire::Frame::Pub { commit: true, .. }) => committed = true,
-                            Some(pacific_wire::Frame::Sub { .. }) if committed => return,
+                            Some(pacific_wire::Frame::Pub { commit: true, .. }) => committed.store(true, SeqCst),
+                            Some(pacific_wire::Frame::Sub { .. }) if committed.load(SeqCst) => return,
                             _ => {}
                         }
                         if s_tx.send(m).await.is_err() {
