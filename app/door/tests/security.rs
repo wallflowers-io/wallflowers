@@ -5109,7 +5109,7 @@ impl AdmittingArc {
 enum Reach {
     /// On the wire, with each credential its auth takes.
     Wire,
-    /// Called by this test's own sign-up, sign-in, token, join and sign-out.
+    /// Called by this test's own sign-up, sign-in, token, id_token, join and sign-out.
     Exercised,
     /// The change stream: read after the retract, and again after a reconnect.
     Stream,
@@ -5128,7 +5128,8 @@ fn d60_reach(router: &str, method: &str, path: &str) -> Option<Reach> {
         ("door", "POST", "/v2/mint" | "/v2/apply" | "/v2/batch" | "/v2/add" | "/v2/bundle" | "/v2/site/address" | "/v2/signup/continue" | "/v2/history" | "/signin/site"
             | "/v2/connect" | "/v2/link" | "/v2/conversation") => Wire,
         ("door", "POST", "/v2/signup" | "/v2/signup/finish" | "/v2/signin" | "/v2/signin/finish" | "/v2/signout" | "/v2/token" | "/v2/join") => Exercised,
-        ("door", "GET", "/join") => Exercised,
+        ("door", "GET", "/join" | "/oidc/authorize") | ("door", "POST", "/oidc/token") => Exercised,
+        ("door", "GET", "/.well-known/openid-configuration" | "/.well-known/jwks.json") => Wire,
         ("door", "GET", "/v2/events") => Stream,
         ("gateway", "GET", "/v1/face/:slug" | "/v1/face/:slug/items" | "/v1/face/:slug/escape" | "/v1/face/:slug/door" | "/v1/face/:slug/brand"
             | "/v1/face/:slug/post/:id" | "/v1/face/:slug/post/:id/document") => Face(&["/faces"]),
@@ -5238,6 +5239,22 @@ async fn d60_token(http: &reqwest::Client, door: &Door, who: &Account) -> (Dpop,
     let r = exchange(http, door, Some(key.proof("POST", &format!("{}/v2/token", door.base), None)), &code, &verifier, CLIENT).await;
     let t = r.json::<serde_json::Value>().await.unwrap()["access_token"].as_str().expect("a token").to_string();
     (key, t)
+}
+
+/// Log in with WallFlowers for `who`, as a site's server meets it: authorize's answer, then
+/// the id_token its code trades for.
+async fn d60_id_token(http: &reqwest::Client, door: &Door, who: &Account, label: &str) -> Vec<(String, String)> {
+    let (verifier, challenge) = pkce();
+    let q = [
+        ("response_type", "code"), ("client_id", ID_CLIENT), ("redirect_uri", ID_CALLBACK), ("scope", "openid"),
+        ("state", "st-id"), ("nonce", "d60"), ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+    ];
+    let (s, window) = said(http.get(format!("{}/oidc/authorize", door.base)).query(&q).send().await.unwrap()).await;
+    assert_eq!(s, 200, "{label}: authorize, on to the window: {window}");
+    let code = code_of(&identity_sign_in(http, door, &who.handle, &who.prf, id_cb(ID_CLIENT, ID_CALLBACK, &challenge, "d60")).await);
+    let (s, out) = id_token_for(http, door, &exchange_form(&code, &verifier, ID_CLIENT, ID_CALLBACK)).await;
+    assert_eq!(s, 200, "{label}: the id_token: {out}");
+    vec![(format!("{label} GET /oidc/authorize"), window), (format!("{label} POST /oidc/token"), out.to_string())]
 }
 
 async fn d60_call(http: &reqwest::Client, door: &Door, who: &D60Who<'_>, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, String) {
@@ -5414,11 +5431,17 @@ async fn d60_a_retracted_posts_words_are_served_by_no_route() {
 
     // THE SITE'S CLIENT, its kiosk, and its Arc.
     let clients = auth.root.join("clients-d60.json");
-    std::fs::write(&clients, serde_json::json!({ CLIENT: { "name": "", "callbacks": [CALLBACK], "origins": ["https://client.example.test"], "site": site } }).to_string()).unwrap();
-    let door = Door::start_with(&[
+    std::fs::write(&clients, serde_json::json!({
+        CLIENT: { "name": "", "callbacks": [CALLBACK], "origins": ["https://client.example.test"], "site": site },
+        ID_CLIENT: { "name": "Our Canals", "scope": "identity", "callbacks": [ID_CALLBACK], "origins": [], "site": "" },
+    }).to_string()).unwrap();
+    let oidc = oidc_keys(&auth.root.join("oidc-d60"));
+    let mut env = borrowed(&oidc);
+    env.extend([
         ("DOOR_AUTH", auth.url.as_str()), ("DOOR_RELAY", relay.url.as_str()), ("DOOR_CLIENTS", clients.to_str().unwrap()),
         ("DOOR_CLAIM_KEYS", keys.to_str().unwrap()), ("DOOR_ARC", arc.url.as_str()),
     ]);
+    let door = Door::start_with(&env);
     let http = door.http();
     let (_, icd_hash) = {
         let r = http.get(format!("{}/v2/icd", door.base)).send().await.unwrap();
@@ -5480,6 +5503,8 @@ async fn d60_a_retracted_posts_words_are_served_by_no_route() {
     let (vkey, vt) = d60_token(&http, &door, &visitor).await;
     seen.extend(d60_read(&http, &door, &rows, &vme, "visitor cookie, after the restate", &r).await);
     seen.extend(d60_read(&http, &door, &rows, &D60Who::Token(&vkey, &vt), "visitor token, after the restate", &r).await);
+    seen.extend(d60_id_token(&http, &door, &visitor, "visitor, after the restate").await);
+    seen.extend(d60_id_token(&http, &door, &owner, "owner, after the restate").await);
     seen.extend(d60_sign_out(&http, &door, "visitor", &[D60Who::Cookie(&vcookie), D60Who::Token(&vkey, &vt)]).await);
     seen.extend(d60_sign_out(&http, &door, "owner", &[D60Who::Cookie(&cookie)]).await);
 
@@ -6513,18 +6538,21 @@ fn identity_env(root: &std::path::Path) -> Vec<(String, String)> {
     let clients = root.join("clients.json");
     let entry = |name: &str, callback: &str| serde_json::json!({ "name": name, "scope": "identity", "callbacks": [callback], "origins": [], "site": "" });
     std::fs::write(&clients, serde_json::json!({ ID_CLIENT: entry("Our Canals", ID_CALLBACK), ID_OTHER: entry("Other", ID_OTHER_CALLBACK) }).to_string()).unwrap();
+    let mut env = oidc_keys(root);
+    env.extend([("DOOR_CLIENTS".into(), clients.to_string_lossy().into_owned()), ("DOOR_SURFACE".into(), "identity".into())]);
+    env
+}
+
+/// The two keys `door oidc-keygen` makes, under `root`, as DOOR_OIDC_KEY and DOOR_OIDC_SUB_KEY.
+fn oidc_keys(root: &std::path::Path) -> Vec<(String, String)> {
+    std::fs::create_dir_all(root).unwrap();
     let key = |name: &str| {
         let path = root.join(name);
         let out = Command::new(env!("CARGO_BIN_EXE_door")).args(["oidc-keygen", path.to_str().unwrap()]).output().unwrap();
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("kid "), "door oidc-keygen: {out:?}");
         path.to_string_lossy().into_owned()
     };
-    vec![
-        ("DOOR_CLIENTS".into(), clients.to_string_lossy().into_owned()),
-        ("DOOR_OIDC_KEY".into(), key("signing.key")),
-        ("DOOR_OIDC_SUB_KEY".into(), key("sub.key")),
-        ("DOOR_SURFACE".into(), "identity".into()),
-    ]
+    vec![("DOOR_OIDC_KEY".into(), key("signing.key")), ("DOOR_OIDC_SUB_KEY".into(), key("sub.key"))]
 }
 
 fn borrowed(env: &[(String, String)]) -> Vec<(&str, &str)> {
