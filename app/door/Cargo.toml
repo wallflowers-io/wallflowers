@@ -42,6 +42,11 @@ libc = "0.2"
 # DPoP proofs a public site signs (token.rs; RFC 9449)
 p256 = { version = "0.13", features = ["ecdsa"] }
 hex = "0.4"
+# the id_token an identity client's code is traded for (oidc.rs; RFC 8037 EdDSA), and in the
+# tests a kiosk's claim, signed as the kiosk signs it (A-3)
+ed25519-dalek = "2"
+# /oidc/token's form body (url's own parser, already in the tree)
+form_urlencoded = "1"
 # the model served gzip-compressed, once, at start (icd.rs); miniz_oxide, pure Rust
 flate2 = "1"
 # training_wheels P0 (mdr/training-wheels.md): PostgreSQL on the local socket, and the
@@ -50,7 +55,5 @@ postgres = { version = "0.19", features = ["with-serde_json-1", "with-uuid-1"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
-# a kiosk's claim, signed in the tests as the kiosk signs it (A-3)
-ed25519-dalek = "2"
 # a request through one layer, in-process (tw::capture's tests)
 tower = { version = "0.5", features = ["util"] }
