@@ -26,7 +26,7 @@ PKGS = $(shell cd $(PRODUCT) && PATH='$(PATH)' cargo metadata --no-deps --format
 ARC_HOST   := https://arc.wallflowers.io
 
 .DEFAULT_GOAL := help
-.PHONY: help status check check-icd check-play check-core check-arc check-auth check-harness check-door check-ios e2e e2e-browser ci ci-hooks coverage ui-coverage \
+.PHONY: help status check check-icd check-play check-core check-arc check-auth check-harness check-door check-ios e2e e2e-browser e2e-oidc ci ci-hooks coverage ui-coverage \
         wasm serve stop deploy-app deploy-door deploy-arc deploy-docs live site-setup
 
 help:  ## this list
@@ -126,6 +126,10 @@ e2e:  ## the WallFlowers path end to end on loopback; outside check for now
 e2e-browser:  ## the path in a visible browser: the real window, a virtual passkey with PRF
 	@printf '  e2e-browser '
 	@$(PINNED) e2e-browser sh -c 'cd $(PRODUCT) && E2E_KEEP=1 $(PY) app/e2e/browser_path.py'
+
+e2e-oidc:  ## Log in with WallFlowers from a relying site's button: headless, a virtual passkey with PRF
+	@printf '  e2e-oidc '
+	@$(PINNED) e2e-oidc sh -c 'cd $(PRODUCT) && E2E_KEEP=1 $(PY) app/e2e/oidc_identity.py'
 
 # ── the CI runner ───────────────────────────────────────────────────────────
 # GitHub's CI jobs (label wf-ci) run here, in a container per job on Colima's wf-ci VM, for as
