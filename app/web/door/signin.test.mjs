@@ -379,6 +379,26 @@ test("a Site's new member: a name, SIGN IN, one prompt (create, with its PRF), a
   assert.equal(w.stored.get('wallflowers.known'), '1', 'the device is known here from now on');
 });
 
+/* Log in with WallFlowers (9 Dec 2026): an identity client's window is a Site's in what it
+   asks, and sends the request's nonce with each finish, for the id_token to echo. */
+const IDENTITY = '?' + new URLSearchParams({ client: 'ourcanals', redirect_uri: 'https://ourcanals.org/auth/callback',
+  code_challenge: 'c'.repeat(43), code_challenge_method: 'S256', state: 's1', nonce: 'n-1' });
+
+test("an identity client's window sends its nonce with the sign-up and the sign-in", async () => {
+  const up = signupWindow({ search: IDENTITY, atCreate: PRF_AT_CREATE });
+  await settle();
+  named(up, 'Ada');
+  up.el('in').onclick();
+  await until(() => up.landed());
+  assert.equal(up.sent.find((s) => s.path === '/v2/signup/finish').body.client.nonce, 'n-1', 'the sign-up');
+  const known = signupWindow({ search: IDENTITY, known: true });
+  await until(() => known.landed());
+  assert.equal(known.sent.find((s) => s.path === '/v2/signin/finish').body.client.nonce, 'n-1', 'the sign-in');
+  const site = signupWindow({ search: SITE, known: true });
+  await until(() => site.landed());
+  assert.equal(site.sent.find((s) => s.path === '/v2/signin/finish').body.client.nonce, undefined, "a Site's sends none");
+});
+
 test("where the platform gives no PRF at create, one get() reads it: two prompts, never more", async () => {
   const w = signupWindow({ search: SITE, atCreate: { enabled: true }, face: true });
   await settle();
