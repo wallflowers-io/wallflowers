@@ -1,0 +1,1 @@
+{"ourcanals": {"name": "Our Canals", "scope": "identity", "callbacks": ["https://ourcanals.org/auth/callback", "http://localhost:8787/auth/callback"], "origins": [], "site": ""}}

@@ -62,7 +62,7 @@ pub struct Pow {
 
 /// HMAC-SHA256 (RFC 2104) from sha2 alone. The key is shorter than the block, so
 /// it is zero-padded, never hashed.
-fn hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     let (mut ipad, mut opad) = ([0x36u8; 64], [0x5cu8; 64]);
     for (i, k) in key.iter().enumerate() {
         ipad[i] ^= k;

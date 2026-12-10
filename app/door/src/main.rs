@@ -23,6 +23,7 @@ mod auth;
 mod icd;
 mod face;
 mod members;
+mod oidc;
 mod pow;
 mod seal;
 mod token;
@@ -175,6 +176,8 @@ struct Door {
     log_key: Arc<[u8; 32]>,
     /// The Faces a Site's sign-in wears, as read from the Arc (face.rs).
     faces: Arc<face::Kept>,
+    /// Log in with WallFlowers' keys, where this Door holds them (oidc.rs).
+    oidc: Option<Arc<oidc::Oidc>>,
 }
 
 /// A kiosk claim that checked out at `/join`, waiting for its visitor's session.
@@ -246,6 +249,9 @@ struct Cfg {
     /// Behind an edge that names the client (`CF-Connecting-IP`), believe it; on
     /// loopback there is none, and the peer address is the client.
     trust_forwarded: bool,
+    /// `DOOR_SURFACE=identity`: Log in with WallFlowers and nothing else; every other path
+    /// answers 404 (`identity_surface`).
+    identity_only: bool,
 }
 
 impl Cfg {
@@ -288,6 +294,18 @@ fn main() {
     // never over a file already there; the public half is printed, for DOOR_TW_SPOOL_PUB.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [cmd, path] = args.as_slice() {
+        // `door oidc-keygen <path>`: 32 random bytes for DOOR_OIDC_KEY or DOOR_OIDC_SUB_KEY, to
+        // <path>, 0400, never over a file already there; the kid it would sign under is printed.
+        if cmd == "oidc-keygen" {
+            match oidc::keygen(std::path::Path::new(path)) {
+                Ok(kid) => println!("kid {kid}"),
+                Err(e) => {
+                    eprintln!("door oidc-keygen: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if cmd == "tw-keygen" {
             match tw::spool::keygen(std::path::Path::new(path)) {
                 Ok(public) => println!("{public}"),
@@ -396,7 +414,17 @@ fn main() {
             .collect(),
         per_addr: env("DOOR_ATTEMPTS_PER_ADDR", "4").parse().expect("DOOR_ATTEMPTS_PER_ADDR"),
         trust_forwarded: env("DOOR_TRUST_FORWARDED", "0") == "1",
+        identity_only: match env("DOOR_SURFACE", "full").as_str() {
+            "full" => false,
+            "identity" => true,
+            other => panic!("DOOR_SURFACE: {other:?} is neither full nor identity"),
+        },
     };
+    let oidc = oidc::Oidc::from_env(&public).unwrap_or_else(|e| panic!("{e}")).map(Arc::new);
+    if cfg.identity_only && oidc.is_none() {
+        panic!("DOOR_SURFACE=identity serves Log in with WallFlowers alone, and DOOR_OIDC_KEY and DOOR_OIDC_SUB_KEY are not set");
+    }
+    let rules = token::Rules { identity_keys: oidc.is_some(), identity_only: cfg.identity_only };
     let refusals_path = std::path::PathBuf::from(env("DOOR_REFUSALS", &root.join("refusals.jsonl").to_string_lossy()));
     let refusals = std::fs::OpenOptions::new()
         .create(true)
@@ -413,10 +441,14 @@ fn main() {
         opening: Default::default(),
         http: reqwest::Client::builder().timeout(Duration::from_secs(60)).build().expect("http"),
         cfg: Arc::new(cfg),
-        grants: Arc::new(token::Grants::load(
-            std::env::var("DOOR_CLIENTS").ok().filter(|s| !s.is_empty()),
-            Duration::from_secs(env("DOOR_TOKEN_SECS", "3600").parse().expect("DOOR_TOKEN_SECS")),
-        )),
+        grants: Arc::new(
+            token::Grants::load(
+                std::env::var("DOOR_CLIENTS").ok().filter(|s| !s.is_empty()),
+                Duration::from_secs(env("DOOR_TOKEN_SECS", "3600").parse().expect("DOOR_TOKEN_SECS")),
+            )
+            .ruled(rules)
+            .unwrap_or_else(|e| panic!("DOOR_CLIENTS: {e}")),
+        ),
         refusals: Arc::new(Mutex::new(refusals)),
         refusals_path: Arc::new(refusals_path.clone()),
         // TRAINING_WHEELS (P0): on when its env is whole, and said either way.
@@ -434,6 +466,7 @@ fn main() {
         faces: Arc::new(face::Kept::default()),
         joins: Arc::new(Mutex::new(HashMap::new())),
         pow: Arc::new(pow::Pow::new()),
+        oidc,
     };
     prune_refusals(&door);
 
@@ -550,6 +583,10 @@ fn router(door: &Door, webapp: &str) -> Router {
         .route("/door/face.css", get(face_css))
         .route("/door/face-mark", get(face_mark))
         .route("/.well-known/apple-app-site-association", get(aasa))
+        .route("/.well-known/openid-configuration", get(oidc_discovery))
+        .route("/.well-known/jwks.json", get(oidc_jwks))
+        .route("/oidc/authorize", get(oidc_authorize))
+        .route("/oidc/token", post(oidc_token))
         .route("/", get(page.clone()))
         .route("/index.html", get(page))
         .fallback_service(tower_http::services::ServeDir::new(&webapp));
@@ -558,6 +595,8 @@ fn router(door: &Door, webapp: &str) -> Router {
         Some(t) => routes.layer(axum::middleware::from_fn_with_state(t.clone(), tw::capture)),
         None => routes,
     };
+    // DOOR_SURFACE=identity: everything off the identity surface is dark, the webapp's files too.
+    let routes = if door.cfg.identity_only { routes.layer(axum::middleware::from_fn(identity_surface)) } else { routes };
     routes
         .layer(cors)
         .layer(axum::middleware::from_fn(sandboxed))
@@ -566,6 +605,40 @@ fn router(door: &Door, webapp: &str) -> Router {
         .layer(axum::middleware::map_response_with_state(door.clone(), over_tls))
         .layer(axum::middleware::from_fn_with_state(door.clone(), on_the_record))
         .with_state(door.clone())
+}
+
+/// What a Door serving Log in with WallFlowers alone answers (`DOOR_SURFACE=identity`): the
+/// window and its ceremony, the four OIDC routes, and the window's own files. `/signin` itself
+/// answers 404 without an identity client (`signin`).
+const IDENTITY_SURFACE: &[&str] = &[
+    "/.well-known/openid-configuration",
+    "/.well-known/jwks.json",
+    "/oidc/authorize",
+    "/oidc/token",
+    "/signin",
+    "/v2/signin",
+    "/v2/signin/finish",
+    "/v2/signup",
+    "/v2/signup/finish",
+    "/v2/signup/continue",
+    "/v2/work",
+    "/door/seal.js",
+    "/door/signin.js",
+    "/door/pow-worker.js",
+    "/door/return-path.js",
+    "/door/perf.js",
+    "/door/signin.css",
+    "/door/wordmark.svg",
+    "/door/wallflowers.png",
+];
+
+/// Everything off the identity surface answers 404, as if it were not there.
+async fn identity_surface(req: Request, next: axum::middleware::Next) -> Response {
+    if IDENTITY_SURFACE.contains(&req.uri().path()) {
+        next.run(req).await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 /// THE PASSKEY'S RP ID IS THIS DOOR'S OWN HOST (D-33, O-58): the ceremony's output is
@@ -828,27 +901,26 @@ async fn signin(
     State(door): State<Door>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> Response {
+    // A Door serving Log in with WallFlowers alone has no window of its own.
+    if door.cfg.identity_only && !q.contains_key("client") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     // A PUBLIC SITE'S SIGN-IN: its client and callback registered, a PKCE S256
     // challenge and a state, or no window at all (DT-9).
     if let Some(client) = q.get("client") {
         let asked = q.get("redirect_uri").map(String::as_str).unwrap_or("");
-        // A client or a callback this Door has not registered (HACK_USER #18): the refusal, as a
-        // page with its one way on, the registration's docs; never a link to the callback asked for.
         if let Err(why) = door.grants.callback(client, asked) {
-            let no = refused(StatusCode::BAD_REQUEST, "/signin", why);
-            let page = include_str!("../../web/door/signin-unregistered.html").replace("__WHY__", &face::esc(&no.1));
-            let csp = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
-            let head = [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store"), (header::CONTENT_SECURITY_POLICY, csp)];
-            let mut r = (no.0, head, page).into_response();
-            r.extensions_mut().insert(Reason(no.1));
-            return r;
+            return unregistered("/signin", why);
         }
-        let ok = door.grants.callback(client, asked).map(|_| ()).and_then(|_| {
+        let ok = door.grants.callback(client, asked).and_then(|(c, _)| {
             if q.get("code_challenge_method").map(String::as_str) != Some("S256") {
                 return Err("code_challenge_method must be S256".to_string());
             }
             if !q.get("code_challenge").is_some_and(|c| token::s256(c)) || q.get("state").map_or(true, |s| s.is_empty()) {
                 return Err("an S256 code_challenge and a state are required".to_string());
+            }
+            if c.scope == token::Reach::Identity && !q.get("nonce").is_some_and(|n| token::nonce_ok(n)) {
+                return Err("a nonce of 1 to 128 unreserved characters is required".to_string());
             }
             Ok(())
         });
@@ -871,9 +943,16 @@ async fn signin(
     };
     // A Site's window carries only the Site: no WallFlowers mark at its foot (Ralph, 30 Sep: "make
     // passkey (*1 page*, no wallflowers branding)").
+    let wordmark = r#"<img class="mark" src="/door/wordmark.svg" alt="WallFlowers">"#;
     let (mode, title, links, top) = match &registered {
-        None => (String::new(), "WallFlowers".to_string(), String::new(),
-                 r#"<img class="mark" src="/door/wordmark.svg" alt="WallFlowers">"#.to_string()),
+        None => (String::new(), "WallFlowers".to_string(), String::new(), wordmark.to_string()),
+        // LOG IN WITH WALLFLOWERS (Ralph, 9 Dec 2026): the Door's own window, and the one
+        // thing the person consents to, said once: the site sees their name.
+        Some(c) if c.scope == token::Reach::Identity => {
+            let name = if c.name.is_empty() { q["client"].clone() } else { c.name.clone() };
+            let consent = format!(r#"<p class="for">Continue to <b>{}</b>. They see your name.</p>"#, face::esc(&name));
+            (String::new(), "WallFlowers".to_string(), String::new(), format!("{wordmark}{consent}"))
+        }
         Some(c) => {
             let name = brand.as_ref().map(|b| b.name.clone())
                 .unwrap_or_else(|| if c.name.is_empty() { q["client"].clone() } else { c.name.clone() });
@@ -914,6 +993,18 @@ async fn signin(
         page,
     )
         .into_response()
+}
+
+/// A client or a callback this Door has not registered (HACK_USER #18): the refusal, as a
+/// page with its one way on, the registration's docs; never a link to the callback asked for.
+fn unregistered(route: &str, why: String) -> Response {
+    let no = refused(StatusCode::BAD_REQUEST, route, why);
+    let page = include_str!("../../web/door/signin-unregistered.html").replace("__WHY__", &face::esc(&no.1));
+    let csp = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+    let head = [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store"), (header::CONTENT_SECURITY_POLICY, csp)];
+    let mut r = (no.0, head, page).into_response();
+    r.extensions_mut().insert(Reason(no.1));
+    r
 }
 
 /// A Site's Face, as the Arc's gateway serves it for a window elsewhere: the Arc's answer,
@@ -1544,13 +1635,16 @@ struct Callback {
     redirect_uri: String,
     code_challenge: String,
     state: String,
+    /// An identity client's OIDC nonce, which its id_token echoes.
+    #[serde(default)]
+    nonce: Option<String>,
 }
 
 /// How a finished sign-in answers: the webapp gets its cookie; a public site gets
 /// a code, at the callback it REGISTERED, with the state unchanged (Ralph, 26 Sep:
 /// "a proper callback"). The code goes nowhere else, and never in a log.
 /// `proc` is the person's process, newly opened; `None` where theirs is live already.
-fn landed(door: &Door, proc: Option<Proc>, pk: String, cb: Option<Callback>, mut body: serde_json::Value, route: &str) -> Result<Response, Refusal> {
+async fn landed(door: &Door, proc: Option<Proc>, pk: String, cb: Option<Callback>, mut body: serde_json::Value, route: &str) -> Result<Response, Refusal> {
     let Some(cb) = cb else {
         let id = random_hex(32);
         seat(door, &id, &pk, proc, None, false, route)?;
@@ -1561,8 +1655,10 @@ fn landed(door: &Door, proc: Option<Proc>, pk: String, cb: Option<Callback>, mut
     // A client's session reaches its Site; none reaches the whole account (O-58). A wild
     // client's reaches none until its person chooses one at the Site step (R3.1 (C)).
     let wild = client.site == token::WILD;
+    let identity = client.scope == token::Reach::Identity;
     let scope = Some(if wild { String::new() } else { client.site.clone() });
     let id = random_hex(32);
+    let nonce = cb.nonce.clone().unwrap_or_default();
     // A NEW ACCOUNT'S WORDS COME FIRST (NC-53). Writing twenty-four words down takes
     // longer than a code's minute, so a sign-up waits, its session held, until the
     // visitor continues; the code is minted then. A sign-in has no words, and goes on.
@@ -1571,13 +1667,27 @@ fn landed(door: &Door, proc: Option<Proc>, pk: String, cb: Option<Callback>, mut
     let redirect = if words {
         let handle = door
             .grants
-            .pend(&cb.client, &registered, &cb.code_challenge, &cb.state, &id)
+            .pend(&cb.client, &registered, &cb.code_challenge, &cb.state, &id, &nonce)
             .map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?;
         body["continue"] = serde_json::Value::String(handle);
         None
     } else if wild {
         step = Some(door.grants.pick(&cb.client, &registered, &cb.code_challenge, &cb.state, &id).map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?);
         Some(SITE_STEP.to_string())
+    } else if identity {
+        // LOG IN WITH WALLFLOWERS: who signed in rides the code to its id_token, read now from
+        // their own process, which a newly opened one is until it is seated.
+        let at = match &proc {
+            Some(p) => Some((p.port, p.secret.clone())),
+            None => process_of(door, &pk),
+        };
+        let name = match at {
+            Some((port, secret)) => display_name(door, port, &secret).await,
+            None => String::new(),
+        };
+        let who = token::Who { pk: pk.clone(), name, nonce };
+        let code = door.grants.code_identity(&cb.client, &registered, &cb.code_challenge, &id, who).map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?;
+        Some(redirect_to(&registered, &code, &cb.state))
     } else {
         let code = door.grants.code(&cb.client, &registered, &cb.code_challenge, &id).map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?;
         Some(redirect_to(&registered, &code, &cb.state))
@@ -1587,6 +1697,23 @@ fn landed(door: &Door, proc: Option<Proc>, pk: String, cb: Option<Callback>, mut
         body["redirect"] = serde_json::Value::String(r);
     }
     Ok(with_step(door, by(([(header::CACHE_CONTROL, "no-store")], Json(body)), &pk, &id), step.as_deref()))
+}
+
+/// The port and secret of `pk`'s process, where it is live.
+fn process_of(door: &Door, pk: &str) -> Option<(u16, String)> {
+    door.live.lock().unwrap().persons.get(pk).map(|p| (p.proc.port, p.proc.secret.clone()))
+}
+
+/// The person's name as their own process reads it (/v2/me), or empty where it cannot say:
+/// the id_token then carries no name, and the site names them itself.
+async fn display_name(door: &Door, port: u16, secret: &str) -> String {
+    match call_at(door, port, secret, reqwest::Method::GET, "/v2/me", None).await {
+        Ok(me) => me["display_name"].as_str().unwrap_or_default().to_string(),
+        Err((status, why)) => {
+            eprintln!("door: a name for an identity client could not be read ({status}): {why}");
+            String::new()
+        }
+    }
 }
 
 /// R3.1 (C), THE SITE STEP: where a wild client's window goes after the passkey, by a Strict
@@ -1729,6 +1856,16 @@ async fn sign_up_continue(State(door): State<Door>, Json(i): Json<ContinueIn>) -
         }
         None => return Err(refused(StatusCode::UNAUTHORIZED, route, "the sign-up's session has ended; sign in to continue")),
     };
+    // An identity client's: who signed up rides the code to its id_token.
+    if door.grants.client(&c.client).is_some_and(|k| k.scope == token::Reach::Identity) {
+        let name = match process_of(&door, &pk) {
+            Some((port, secret)) => display_name(&door, port, &secret).await,
+            None => String::new(),
+        };
+        let code = door.grants.mint_identity_for(&c, &pk, &name).map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?;
+        let body = serde_json::json!({ "redirect": redirect_to(&c.callback, &code, &c.state) });
+        return Ok(by(([(header::CACHE_CONTROL, "no-store")], Json(body)), &pk, &c.session));
+    }
     // A wild client's sign-up goes on to the Site step (R3.1 (C)).
     if door.grants.client(&c.client).is_some_and(|k| k.site == token::WILD) {
         let step = door.grants.pick_for(&c).map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?;
@@ -1765,9 +1902,12 @@ fn take(door: &Door, attempt: &str, signup: bool, route: &str) -> Result<Attempt
 /// with its words unseen.
 fn callback_ok(door: &Door, cb: &Option<Callback>, route: &str) -> Result<(), Refusal> {
     let Some(cb) = cb else { return Ok(()) };
-    door.grants.callback(&cb.client, &cb.redirect_uri).map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?;
+    let (client, _) = door.grants.callback(&cb.client, &cb.redirect_uri).map_err(|w| refused(StatusCode::BAD_REQUEST, route, w))?;
     if !token::s256(&cb.code_challenge) || cb.state.is_empty() {
         return Err(refused(StatusCode::BAD_REQUEST, route, "an S256 code_challenge and a state are required"));
+    }
+    if client.scope == token::Reach::Identity && !cb.nonce.as_deref().is_some_and(token::nonce_ok) {
+        return Err(refused(StatusCode::BAD_REQUEST, route, "a nonce of 1 to 128 unreserved characters is required"));
     }
     Ok(())
 }
@@ -1797,7 +1937,7 @@ async fn sign_up_finish(State(door): State<Door>, Json(i): Json<FinishIn>) -> Re
     challenge(&door, &a.proc, &pk, route).await?;
     // The words, now that the account they recover exists; once, never cached.
     let body = serde_json::json!({ "pk": format!("ed25519:{pk}"), "words": done["words"] });
-    landed(&door, Some(a.proc), pk, i.client, body, route)
+    landed(&door, Some(a.proc), pk, i.client, body, route).await
 }
 
 /// Sign-in, first half: a process and its key, before anyone is known.
@@ -1874,7 +2014,7 @@ async fn sign_in_finish(State(door): State<Door>, Json(i): Json<FinishIn>) -> Re
 /// their process is opened from the attempt's (build-worker-c, (4)).
 async fn join_live(door: &Door, a: Attempt, attempt: &str, pk: &str, cb: Option<Callback>, route: &str) -> Result<Response, Refusal> {
     let body = serde_json::json!({ "pk": format!("ed25519:{pk}"), "resume": null });
-    match landed(door, None, pk.to_string(), cb.clone(), body, route) {
+    match landed(door, None, pk.to_string(), cb.clone(), body, route).await {
         Err(_) if !door.live.lock().unwrap().persons.contains_key(pk) => open(door, a, attempt, pk, cb, route).await,
         r => r,
     }
@@ -1896,7 +2036,7 @@ async fn open(door: &Door, a: Attempt, attempt: &str, pk: &str, cb: Option<Callb
         Err((s, why)) => return Err(refused(s, route, why)),
     };
     let body = serde_json::json!({ "pk": format!("ed25519:{pk}"), "resume": done["resume"] });
-    landed(door, Some(a.proc), pk.to_string(), cb, body, route)
+    landed(door, Some(a.proc), pk.to_string(), cb, body, route).await
 }
 
 /// Sign-out: the session ends, its process with it, and the cookie is cleared.
@@ -2277,6 +2417,107 @@ fn dpop(h: &HeaderMap) -> &str {
     h.get("dpop").and_then(|v| v.to_str().ok()).unwrap_or("")
 }
 
+/// GET /.well-known/openid-configuration (OpenID Connect Discovery 1.0 §4): where Log in with
+/// WallFlowers' endpoints are. 404 where this Door holds no keys for it.
+async fn oidc_discovery(State(door): State<Door>) -> Response {
+    match &door.oidc {
+        Some(o) => ([(header::CACHE_CONTROL, "public, max-age=300")], Json(o.discovery())).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// GET /.well-known/jwks.json: the key a site checks an id_token against.
+async fn oidc_jwks(State(door): State<Door>) -> Response {
+    match &door.oidc {
+        Some(o) => ([(header::CACHE_CONTROL, "public, max-age=300")], Json(o.jwks())).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// GET /oidc/authorize: an identity client's request, held to the code flow with PKCE
+/// (OIDC Core §3.1.2.1), then sent on to the window under the Door's own names. Anything amiss
+/// is the Door's refusal, never a redirect to a callback.
+async fn oidc_authorize(
+    State(door): State<Door>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    let route = "/oidc/authorize";
+    if door.oidc.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    let (client, asked) = (get("client_id"), get("redirect_uri"));
+    let c = match door.grants.callback(client, asked) {
+        Ok((c, _)) => c,
+        Err(why) => return unregistered(route, why),
+    };
+    let checked = if c.scope != token::Reach::Identity {
+        Err(format!("client {client:?} is not registered for Log in with WallFlowers"))
+    } else if get("response_type") != "code" {
+        Err("response_type must be code".to_string())
+    } else if !get("scope").split(' ').any(|s| s == "openid") {
+        Err("scope must include openid".to_string())
+    } else if get("code_challenge_method") != "S256" || !token::s256(get("code_challenge")) {
+        Err("an S256 code_challenge is required".to_string())
+    } else if get("state").is_empty() {
+        Err("a state is required".to_string())
+    } else if !token::nonce_ok(get("nonce")) {
+        Err("a nonce of 1 to 128 unreserved characters is required".to_string())
+    } else {
+        Ok(())
+    };
+    if let Err(why) = checked {
+        return refused(StatusCode::BAD_REQUEST, route, why).into_response();
+    }
+    let to = format!(
+        "/signin?client={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}&nonce={}",
+        url_escape(client),
+        url_escape(asked),
+        url_escape(get("code_challenge")),
+        url_escape(get("state")),
+        url_escape(get("nonce")),
+    );
+    (StatusCode::FOUND, [(header::LOCATION, to), (header::CACHE_CONTROL, "no-store".to_string())]).into_response()
+}
+
+/// The largest form /oidc/token reads: a code, a verifier, a client id and a callback.
+const OIDC_FORM_MAX: usize = 4096;
+
+/// POST /oidc/token: an identity client's code and its PKCE verifier, traded server to server
+/// for an id_token (OIDC Core §3.1.3). A public client: no secret, no DPoP, no CORS. The code is
+/// spent whatever the answer, and its session is then held by nothing: the sweeper ends it.
+async fn oidc_token(State(door): State<Door>, h: HeaderMap, body: axum::body::Body) -> Response {
+    let Some(oidc) = door.oidc.clone() else { return StatusCode::NOT_FOUND.into_response() };
+    let fail = |error: &'static str, why: String| {
+        let mut r = (StatusCode::BAD_REQUEST, [(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({ "error": error }))).into_response();
+        r.extensions_mut().insert(Reason(why));
+        r
+    };
+    let form = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
+    if !form {
+        return fail("invalid_request", "the body is not application/x-www-form-urlencoded".into());
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, OIDC_FORM_MAX).await else {
+        return fail("invalid_request", format!("the body is over {OIDC_FORM_MAX} bytes"));
+    };
+    let f: HashMap<String, String> = form_urlencoded::parse(&bytes).into_owned().collect();
+    let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+    if get("grant_type") != "authorization_code" {
+        return fail("invalid_request", "grant_type must be authorization_code".into());
+    }
+    let (code, verifier, client, callback) = (get("code"), get("code_verifier"), get("client_id"), get("redirect_uri"));
+    if [code, verifier, client, callback].iter().any(|v| v.is_empty()) {
+        return fail("invalid_request", "code, code_verifier, client_id and redirect_uri are required".into());
+    }
+    match door.grants.redeem_identity(code, verifier, client, callback) {
+        Ok(who) => {
+            let id_token = oidc.id_token(client, &who.pk, &who.name, &who.nonce, now_secs());
+            ([(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")], Json(serde_json::json!({ "id_token": id_token }))).into_response()
+        }
+        Err(why) => fail("invalid_grant", why),
+    }
+}
+
 #[derive(Deserialize)]
 struct TokenIn {
     code: String,
@@ -2602,6 +2843,7 @@ mod tests {
                 apple_apps: vec![],
                 per_addr: 4,
                 trust_forwarded: false,
+                identity_only: false,
             }),
             http: reqwest::Client::new(),
             grants: Arc::new(crate::token::Grants::load(None, s(3600))),
@@ -2612,6 +2854,7 @@ mod tests {
             faces: Arc::new(super::face::Kept::default()),
             joins: Default::default(),
             pow: Arc::new(crate::pow::Pow::new()),
+            oidc: None,
         }
     }
 

@@ -15,7 +15,8 @@
      callback that site registered, carrying a code; the page follows it as is. */
   var client = params.get('client') ? {
     client: params.get('client'), redirect_uri: params.get('redirect_uri'),
-    code_challenge: params.get('code_challenge'), state: params.get('state')
+    code_challenge: params.get('code_challenge'), state: params.get('state'),
+    nonce: params.get('nonce') || undefined   // Log in with WallFlowers: its id_token echoes it
   } : undefined;
   /* A DEVICE KNOWN HERE (Ralph, 30 Sep: one prompt): once a passkey has signed in or been made
      in this browser, a Site's window asks it at once; before, it asks a name. Only that this

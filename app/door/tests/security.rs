@@ -5109,7 +5109,7 @@ impl AdmittingArc {
 enum Reach {
     /// On the wire, with each credential its auth takes.
     Wire,
-    /// Called by this test's own sign-up, sign-in, token, join and sign-out.
+    /// Called by this test's own sign-up, sign-in, token, id_token, join and sign-out.
     Exercised,
     /// The change stream: read after the retract, and again after a reconnect.
     Stream,
@@ -5128,7 +5128,8 @@ fn d60_reach(router: &str, method: &str, path: &str) -> Option<Reach> {
         ("door", "POST", "/v2/mint" | "/v2/apply" | "/v2/batch" | "/v2/add" | "/v2/bundle" | "/v2/site/address" | "/v2/signup/continue" | "/v2/history" | "/signin/site"
             | "/v2/connect" | "/v2/link" | "/v2/conversation") => Wire,
         ("door", "POST", "/v2/signup" | "/v2/signup/finish" | "/v2/signin" | "/v2/signin/finish" | "/v2/signout" | "/v2/token" | "/v2/join") => Exercised,
-        ("door", "GET", "/join") => Exercised,
+        ("door", "GET", "/join" | "/oidc/authorize") | ("door", "POST", "/oidc/token") => Exercised,
+        ("door", "GET", "/.well-known/openid-configuration" | "/.well-known/jwks.json") => Wire,
         ("door", "GET", "/v2/events") => Stream,
         ("gateway", "GET", "/v1/face/:slug" | "/v1/face/:slug/items" | "/v1/face/:slug/escape" | "/v1/face/:slug/door" | "/v1/face/:slug/brand"
             | "/v1/face/:slug/post/:id" | "/v1/face/:slug/post/:id/document") => Face(&["/faces"]),
@@ -5238,6 +5239,22 @@ async fn d60_token(http: &reqwest::Client, door: &Door, who: &Account) -> (Dpop,
     let r = exchange(http, door, Some(key.proof("POST", &format!("{}/v2/token", door.base), None)), &code, &verifier, CLIENT).await;
     let t = r.json::<serde_json::Value>().await.unwrap()["access_token"].as_str().expect("a token").to_string();
     (key, t)
+}
+
+/// Log in with WallFlowers for `who`, as a site's server meets it: authorize's answer, then
+/// the id_token its code trades for.
+async fn d60_id_token(http: &reqwest::Client, door: &Door, who: &Account, label: &str) -> Vec<(String, String)> {
+    let (verifier, challenge) = pkce();
+    let q = [
+        ("response_type", "code"), ("client_id", ID_CLIENT), ("redirect_uri", ID_CALLBACK), ("scope", "openid"),
+        ("state", "st-id"), ("nonce", "d60"), ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+    ];
+    let (s, window) = said(http.get(format!("{}/oidc/authorize", door.base)).query(&q).send().await.unwrap()).await;
+    assert_eq!(s, 200, "{label}: authorize, on to the window: {window}");
+    let code = code_of(&identity_sign_in(http, door, &who.handle, &who.prf, id_cb(ID_CLIENT, ID_CALLBACK, &challenge, "d60")).await);
+    let (s, out) = id_token_for(http, door, &exchange_form(&code, &verifier, ID_CLIENT, ID_CALLBACK)).await;
+    assert_eq!(s, 200, "{label}: the id_token: {out}");
+    vec![(format!("{label} GET /oidc/authorize"), window), (format!("{label} POST /oidc/token"), out.to_string())]
 }
 
 async fn d60_call(http: &reqwest::Client, door: &Door, who: &D60Who<'_>, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, String) {
@@ -5414,11 +5431,17 @@ async fn d60_a_retracted_posts_words_are_served_by_no_route() {
 
     // THE SITE'S CLIENT, its kiosk, and its Arc.
     let clients = auth.root.join("clients-d60.json");
-    std::fs::write(&clients, serde_json::json!({ CLIENT: { "name": "", "callbacks": [CALLBACK], "origins": ["https://client.example.test"], "site": site } }).to_string()).unwrap();
-    let door = Door::start_with(&[
+    std::fs::write(&clients, serde_json::json!({
+        CLIENT: { "name": "", "callbacks": [CALLBACK], "origins": ["https://client.example.test"], "site": site },
+        ID_CLIENT: { "name": "Our Canals", "scope": "identity", "callbacks": [ID_CALLBACK], "origins": [], "site": "" },
+    }).to_string()).unwrap();
+    let oidc = oidc_keys(&auth.root.join("oidc-d60"));
+    let mut env = borrowed(&oidc);
+    env.extend([
         ("DOOR_AUTH", auth.url.as_str()), ("DOOR_RELAY", relay.url.as_str()), ("DOOR_CLIENTS", clients.to_str().unwrap()),
         ("DOOR_CLAIM_KEYS", keys.to_str().unwrap()), ("DOOR_ARC", arc.url.as_str()),
     ]);
+    let door = Door::start_with(&env);
     let http = door.http();
     let (_, icd_hash) = {
         let r = http.get(format!("{}/v2/icd", door.base)).send().await.unwrap();
@@ -5480,6 +5503,8 @@ async fn d60_a_retracted_posts_words_are_served_by_no_route() {
     let (vkey, vt) = d60_token(&http, &door, &visitor).await;
     seen.extend(d60_read(&http, &door, &rows, &vme, "visitor cookie, after the restate", &r).await);
     seen.extend(d60_read(&http, &door, &rows, &D60Who::Token(&vkey, &vt), "visitor token, after the restate", &r).await);
+    seen.extend(d60_id_token(&http, &door, &visitor, "visitor, after the restate").await);
+    seen.extend(d60_id_token(&http, &door, &owner, "owner, after the restate").await);
     seen.extend(d60_sign_out(&http, &door, "visitor", &[D60Who::Cookie(&vcookie), D60Who::Token(&vkey, &vt)]).await);
     seen.extend(d60_sign_out(&http, &door, "owner", &[D60Who::Cookie(&cookie)]).await);
 
@@ -6496,4 +6521,314 @@ async fn hu18_an_unregistered_client_or_callback_is_refused_with_the_way_to_regi
 /// A URL as a query value.
 fn b64u_free(u: &str) -> String {
     u.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+// ─── Log in with WallFlowers: an identity client's id_token (Ralph, 9 Dec 2026) ──────
+
+const ID_CLIENT: &str = "ourcanals";
+const ID_CALLBACK: &str = "http://localhost:8787/auth/callback";
+const ID_OTHER: &str = "othersite";
+const ID_OTHER_CALLBACK: &str = "https://other.example.test/cb";
+
+/// A Door serving Log in with WallFlowers alone, as door-02 is configured: two identity
+/// clients, the keys `door oidc-keygen` makes, and DOOR_SURFACE=identity. Owned, for
+/// `Door::start_with`.
+fn identity_env(root: &std::path::Path) -> Vec<(String, String)> {
+    std::fs::create_dir_all(root).unwrap();
+    let clients = root.join("clients.json");
+    let entry = |name: &str, callback: &str| serde_json::json!({ "name": name, "scope": "identity", "callbacks": [callback], "origins": [], "site": "" });
+    std::fs::write(&clients, serde_json::json!({ ID_CLIENT: entry("Our Canals", ID_CALLBACK), ID_OTHER: entry("Other", ID_OTHER_CALLBACK) }).to_string()).unwrap();
+    let mut env = oidc_keys(root);
+    env.extend([("DOOR_CLIENTS".into(), clients.to_string_lossy().into_owned()), ("DOOR_SURFACE".into(), "identity".into())]);
+    env
+}
+
+/// The two keys `door oidc-keygen` makes, under `root`, as DOOR_OIDC_KEY and DOOR_OIDC_SUB_KEY.
+fn oidc_keys(root: &std::path::Path) -> Vec<(String, String)> {
+    std::fs::create_dir_all(root).unwrap();
+    let key = |name: &str| {
+        let path = root.join(name);
+        let out = Command::new(env!("CARGO_BIN_EXE_door")).args(["oidc-keygen", path.to_str().unwrap()]).output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("kid "), "door oidc-keygen: {out:?}");
+        path.to_string_lossy().into_owned()
+    };
+    vec![("DOOR_OIDC_KEY".into(), key("signing.key")), ("DOOR_OIDC_SUB_KEY".into(), key("sub.key"))]
+}
+
+fn borrowed(env: &[(String, String)]) -> Vec<(&str, &str)> {
+    env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
+/// What the window sends with a sign-in for an identity client: its request, nonce and all.
+fn id_cb(client: &str, callback: &str, challenge: &str, nonce: &str) -> serde_json::Value {
+    serde_json::json!({ "client": client, "redirect_uri": callback, "code_challenge": challenge, "state": "st-id", "nonce": nonce })
+}
+
+/// A new person through the identity window's sign-up, as signin.js does it: a name, the work,
+/// the PRF sealed, then on past the words the window drops. Their handle and PRF, and the
+/// redirect to the callback.
+async fn identity_sign_up(http: &reqwest::Client, door: &Door, name: &str, cb: serde_json::Value) -> (String, [u8; 32], String) {
+    let r = http.post(format!("{}/v2/signup", door.base)).json(&serde_json::json!({ "name": name, "work": work(http, door, "signup").await })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "/v2/signup");
+    let o: serde_json::Value = r.json().await.unwrap();
+    let (attempt, prf) = (o["attempt"].as_str().unwrap().to_string(), random32());
+    let r = http
+        .post(format!("{}/v2/signup/finish", door.base))
+        .json(&serde_json::json!({ "attempt": attempt, "sealed": seal(o["key"].as_str().unwrap(), &prf, &attempt), "client": cb }))
+        .send()
+        .await
+        .unwrap();
+    let (s, body) = said(r).await;
+    assert_eq!(s, 200, "/v2/signup/finish: {body}");
+    let handle = serde_json::from_str::<serde_json::Value>(&body).unwrap()["continue"].as_str().expect("a sign-up continues past the words").to_string();
+    let r = http.post(format!("{}/v2/signup/continue", door.base)).json(&serde_json::json!({ "continue": handle })).send().await.unwrap();
+    let (s, body) = said(r).await;
+    assert_eq!(s, 200, "/v2/signup/continue: {body}");
+    let redirect = serde_json::from_str::<serde_json::Value>(&body).unwrap()["redirect"].as_str().expect("a redirect").to_string();
+    (o["handle"].as_str().unwrap().to_string(), prf, redirect)
+}
+
+/// A known device's sign-in at the identity window: the redirect.
+async fn identity_sign_in(http: &reqwest::Client, door: &Door, handle: &str, prf: &[u8; 32], cb: serde_json::Value) -> String {
+    let (a, k) = attempt(http, door).await;
+    let (s, body) = said(finish(http, door, serde_json::json!({ "attempt": a, "handle": handle, "sealed": seal(&k, prf, &a), "client": cb })).await).await;
+    assert_eq!(s, 200, "the identity window's sign-in: {body}");
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["redirect"].as_str().expect("a redirect").to_string()
+}
+
+/// /oidc/token as a site's server calls it: a form, no secret, no proof.
+async fn id_token_for(http: &reqwest::Client, door: &Door, form: &[(&str, &str)]) -> (u16, serde_json::Value) {
+    let r = http.post(format!("{}/oidc/token", door.base)).form(form).send().await.unwrap();
+    let s = r.status().as_u16();
+    (s, r.json().await.unwrap_or_default())
+}
+
+fn exchange_form<'a>(code: &'a str, verifier: &'a str, client: &'a str, callback: &'a str) -> [(&'a str, &'a str); 5] {
+    [("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier), ("client_id", client), ("redirect_uri", callback)]
+}
+
+/// An id_token checked as a site checks it, with the JWKS alone: its claims.
+async fn verified(http: &reqwest::Client, door: &Door, token: &str) -> serde_json::Value {
+    use base64::Engine;
+    use ed25519_dalek::Verifier;
+    let d = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).expect("base64url");
+    let jwks: serde_json::Value = http.get(format!("{}/.well-known/jwks.json", door.base)).send().await.unwrap().json().await.unwrap();
+    let [h, c, s] = token.split('.').collect::<Vec<_>>()[..] else { panic!("an id_token is three parts: {token}") };
+    let header: serde_json::Value = serde_json::from_slice(&d(h)).unwrap();
+    assert_eq!(header["alg"], "EdDSA");
+    let jwk = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == header["kid"]).expect("the JWKS holds the id_token's kid");
+    let x: [u8; 32] = d(jwk["x"].as_str().unwrap()).try_into().unwrap();
+    let sig = ed25519_dalek::Signature::from_slice(&d(s)).unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&x).unwrap().verify(format!("{h}.{c}").as_bytes(), &sig).expect("the id_token verifies against the JWKS");
+    serde_json::from_slice(&d(c)).unwrap()
+}
+
+/// LOG IN WITH WALLFLOWERS, END TO END on a Door serving identity alone: discovery names the
+/// endpoints; authorize opens the Door's own window with its one line of consent; a new person
+/// signs up under a name and the code trades, once, for an id_token a site verifies with the
+/// JWKS alone, echoing the nonce and carrying the name; the person's process is gone once it is
+/// spent; a known device signs in again to the same pairwise sub, another site sees another.
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_log_in_with_wallflowers_end_to_end() {
+    let (auth, relay) = (Auth::start(), Relay::start());
+    let env = identity_env(&auth.root.join("oidc"));
+    let mut extra = borrowed(&env);
+    extra.extend([("DOOR_AUTH", auth.url.as_str()), ("DOOR_RELAY", relay.url.as_str())]);
+    let door = Door::start_with(&extra);
+    let http = door.http();
+
+    let d: serde_json::Value = http.get(format!("{}/.well-known/openid-configuration", door.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(d["issuer"], door.base.as_str());
+    assert_eq!(d["token_endpoint"], format!("{}/oidc/token", door.base));
+    assert_eq!(d["authorization_endpoint"], format!("{}/oidc/authorize", door.base));
+
+    // authorize → the window: the Door's own, its consent naming the client, escaped
+    let (verifier, challenge) = pkce();
+    let q = [
+        ("response_type", "code"), ("client_id", ID_CLIENT), ("redirect_uri", ID_CALLBACK), ("scope", "openid"),
+        ("state", "st-id"), ("nonce", "n-0123"), ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+    ];
+    let r = http.get(format!("{}/oidc/authorize", door.base)).query(&q).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.url().path()), (200, "/signin"), "authorize goes on to the window");
+    assert!(r.url().query().unwrap_or_default().contains("nonce=n-0123"), "the nonce rides to the window: {}", r.url());
+    let page = r.text().await.unwrap();
+    assert!(page.contains(r#"<p class="for">Continue to <b>Our Canals</b>. They see your name.</p>"#), "the one line of consent");
+    assert!(page.contains(r#"src="/door/wordmark.svg""#) && !page.contains("data-site"), "the Door's own window, not a Site's");
+
+    // a new person: sign-up, the code, the id_token
+    let (handle, prf, redirect) = identity_sign_up(&http, &door, "Ada Lovelace", id_cb(ID_CLIENT, ID_CALLBACK, &challenge, "n-0123")).await;
+    assert!(redirect.starts_with(&format!("{ID_CALLBACK}?code=")) && redirect.ends_with("&state=st-id"), "{redirect}");
+    let code = code_of(&redirect);
+    let (s, out) = id_token_for(&http, &door, &exchange_form(&code, &verifier, ID_CLIENT, ID_CALLBACK)).await;
+    assert_eq!(s, 200, "the exchange: {out}");
+    let claims = verified(&http, &door, out["id_token"].as_str().unwrap()).await;
+    assert_eq!((claims["iss"].as_str(), claims["aud"].as_str(), claims["nonce"].as_str()), (Some(door.base.as_str()), Some(ID_CLIENT), Some("n-0123")));
+    assert_eq!(claims["name"], "Ada Lovelace");
+    assert!(claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap() <= 300);
+    let sub = claims["sub"].as_str().unwrap().to_string();
+    assert_eq!(sub.len(), 43, "{sub}");
+    let (s, out) = id_token_for(&http, &door, &exchange_form(&code, &verifier, ID_CLIENT, ID_CALLBACK)).await;
+    assert_eq!((s, out["error"].as_str()), (400, Some("invalid_grant")), "the same code twice");
+
+    // no Door session survives the exchange: the sweeper ends the person's process
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while open_session_dirs(&door) > 0 {
+        assert!(Instant::now() < deadline, "the person's process outlived the exchange by 25 s");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // a known device: the same sub; another site: another
+    let (verifier, challenge) = pkce();
+    let code = code_of(&identity_sign_in(&http, &door, &handle, &prf, id_cb(ID_CLIENT, ID_CALLBACK, &challenge, "n-2")).await);
+    let (_, out) = id_token_for(&http, &door, &exchange_form(&code, &verifier, ID_CLIENT, ID_CALLBACK)).await;
+    let again = verified(&http, &door, out["id_token"].as_str().expect("a sign-in's id_token")).await;
+    assert_eq!((again["sub"].as_str(), again["nonce"].as_str()), (Some(sub.as_str()), Some("n-2")), "signed in again, the same member to the same site");
+    let (verifier, challenge) = pkce();
+    let code = code_of(&identity_sign_in(&http, &door, &handle, &prf, id_cb(ID_OTHER, ID_OTHER_CALLBACK, &challenge, "n-3")).await);
+    let (_, out) = id_token_for(&http, &door, &exchange_form(&code, &verifier, ID_OTHER, ID_OTHER_CALLBACK)).await;
+    let other = verified(&http, &door, out["id_token"].as_str().unwrap()).await;
+    assert_eq!(other["aud"], ID_OTHER);
+    assert_ne!(other["sub"].as_str(), Some(sub.as_str()), "pairwise: another site sees another sub");
+
+    // the exchange's refusals: a guess spends the code; the wrong callback; not a form
+    let (verifier, challenge) = pkce();
+    let code = code_of(&identity_sign_in(&http, &door, &handle, &prf, id_cb(ID_CLIENT, ID_CALLBACK, &challenge, "n-4")).await);
+    let (s, out) = id_token_for(&http, &door, &exchange_form(&code, &pkce().0, ID_CLIENT, ID_CALLBACK)).await;
+    assert_eq!((s, out["error"].as_str()), (400, Some("invalid_grant")), "the wrong verifier");
+    let (s, _) = id_token_for(&http, &door, &exchange_form(&code, &verifier, ID_CLIENT, ID_CALLBACK)).await;
+    assert_eq!(s, 400, "a refused code is spent");
+    let (verifier, challenge) = pkce();
+    let code = code_of(&identity_sign_in(&http, &door, &handle, &prf, id_cb(ID_CLIENT, ID_CALLBACK, &challenge, "n-5")).await);
+    let (s, out) = id_token_for(&http, &door, &exchange_form(&code, &verifier, ID_CLIENT, "http://localhost:8787/other")).await;
+    assert_eq!((s, out["error"].as_str()), (400, Some("invalid_grant")), "another callback");
+    let (s, out) = id_token_for(&http, &door, &[("grant_type", "password"), ("code", "x")]).await;
+    assert_eq!((s, out["error"].as_str()), (400, Some("invalid_request")), "another grant");
+    let r = http.post(format!("{}/oidc/token", door.base)).json(&serde_json::json!({ "grant_type": "authorization_code" })).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400, "JSON is not the form");
+
+    // the window refuses an identity sign-in with no nonce, before any code
+    let (a, k) = attempt(&http, &door).await;
+    let mut cb = id_cb(ID_CLIENT, ID_CALLBACK, &pkce().1, "x");
+    cb.as_object_mut().unwrap().remove("nonce");
+    let (s, body) = said(finish(&http, &door, serde_json::json!({ "attempt": a, "handle": handle, "sealed": seal(&k, &prf, &a), "client": cb })).await).await;
+    assert!(s == 400 && body.contains("nonce"), "no nonce: {s} {body}");
+}
+
+/// A Door serving identity alone answers nothing else (DOOR_SURFACE=identity): the webapp,
+/// every /v2 route a site or the webapp reads, the Site step, Faces, the app's association,
+/// and the window itself without an identity client, all 404. Its own surface answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_the_identity_surface_is_dark() {
+    let root = std::env::temp_dir().join(format!("door-security-dark-{}", unique()));
+    let env = identity_env(&root);
+    let door = Door::start_with(&borrowed(&env));
+    let http = door.http();
+    for path in [
+        "/", "/index.html", "/v2/icd", "/v2/me", "/v2/graph", "/v2/signin.js", "/v2/resources.js", "/v2/events", "/join",
+        "/signin", "/signin/site", "/v1/face/canals", "/.well-known/apple-app-site-association", "/door/face.css", "/assets/x.js",
+    ] {
+        let r = http.get(format!("{}{path}", door.base)).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "GET {path} is not dark");
+    }
+    for path in ["/v2/token", "/v2/signout", "/v2/mint", "/v2/join", "/v2/bundle"] {
+        let r = http.post(format!("{}{path}", door.base)).body("{}").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "POST {path} is not dark");
+    }
+    for path in ["/.well-known/openid-configuration", "/.well-known/jwks.json", "/door/signin.js", "/door/wordmark.svg", "/v2/work?for=signup"] {
+        let r = http.get(format!("{}{path}", door.base)).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "GET {path} is on the surface");
+    }
+    let (_, challenge) = pkce();
+    let window = format!("{}/signin?client={ID_CLIENT}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=s&nonce=n", door.base, b64u_free(ID_CALLBACK));
+    assert_eq!(http.get(&window).send().await.unwrap().status().as_u16(), 200, "the window, for an identity client");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// /oidc/authorize holds a request to the code flow before any window: an unregistered
+/// callback gets the Door's page and no redirect; a site's client, another response type, no
+/// openid, no nonce or a plain challenge, each a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_authorize_refuses_before_any_window() {
+    let root = std::env::temp_dir().join(format!("door-security-authorize-{}", unique()));
+    let mut env = identity_env(&root);
+    // A full Door, with a Site's client beside the identity ones.
+    env.retain(|(k, _)| k != "DOOR_SURFACE" && k != "DOOR_CLIENTS");
+    let clients = root.join("mixed.json");
+    let entry = serde_json::json!({ "name": "Our Canals", "scope": "identity", "callbacks": [ID_CALLBACK], "origins": [], "site": "" });
+    let site = serde_json::json!({ "name": "", "callbacks": [CALLBACK], "origins": ["https://client.example.test"], "site": "" });
+    std::fs::write(&clients, serde_json::json!({ ID_CLIENT: entry, CLIENT: site }).to_string()).unwrap();
+    env.push(("DOOR_CLIENTS".into(), clients.to_string_lossy().into_owned()));
+    let door = Door::start_with(&borrowed(&env));
+    let http = door.http();
+    let (_, challenge) = pkce();
+    let good = [
+        ("response_type", "code"), ("client_id", ID_CLIENT), ("redirect_uri", ID_CALLBACK), ("scope", "openid profile"),
+        ("state", "s"), ("nonce", "n"), ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+    ];
+    let ask = |change: &[(&'static str, &'static str)]| {
+        let mut q: Vec<(&str, String)> = good.iter().map(|(k, v)| (*k, v.to_string())).collect();
+        for (k, v) in change {
+            q.retain(|(kk, _)| kk != k);
+            if !v.is_empty() {
+                q.push((k, v.to_string()));
+            }
+        }
+        http.get(format!("{}/oidc/authorize", door.base)).query(&q).send()
+    };
+    let r = ask(&[]).await.unwrap();
+    assert_eq!((r.status().as_u16(), r.url().path()), (200, "/signin"), "the good request reaches the window");
+    let r = ask(&[("redirect_uri", "http://localhost:8787/elsewhere")]).await.unwrap();
+    let (s, url) = (r.status().as_u16(), r.url().clone());
+    let page = r.text().await.unwrap();
+    assert!(s == 400 && url.path() == "/oidc/authorize" && page.contains("is not a callback"), "an unregistered callback: {s} {url}");
+    for (why, change) in [
+        ("a site's client", &[("client_id", CLIENT), ("redirect_uri", CALLBACK)][..]),
+        ("another response type", &[("response_type", "token")][..]),
+        ("no openid", &[("scope", "profile")][..]),
+        ("no nonce", &[("nonce", "")][..]),
+        ("a nonce with a space", &[("nonce", "a b")][..]),
+        ("a plain challenge", &[("code_challenge_method", "plain")][..]),
+        ("no state", &[("state", "")][..]),
+    ] {
+        let r = ask(change).await.unwrap();
+        assert_eq!((r.status().as_u16(), r.url().path()), (400, "/oidc/authorize"), "{why}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An identity client needs the id_token's keys, and a Door serving identity alone serves
+/// nothing else and needs its keys: either way short, the Door does not start, and says why.
+#[test]
+fn oidc_no_identity_door_starts_short_of_its_keys() {
+    let root = std::env::temp_dir().join(format!("door-security-oidc-keys-{}", unique()));
+    let env = identity_env(&root);
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).unwrap().1.as_str();
+    let (status, err) = refused_at_start(&[("DOOR_CLIENTS", get("DOOR_CLIENTS"))]);
+    assert!(status != Some(0) && err.contains("DOOR_OIDC_KEY"), "identity clients with no keys: {err}");
+    let (status, err) = refused_at_start(&[("DOOR_SURFACE", "identity")]);
+    assert!(status != Some(0) && err.contains("DOOR_OIDC_KEY"), "identity alone with no keys: {err}");
+    let (status, err) = refused_at_start(&[("DOOR_OIDC_KEY", get("DOOR_OIDC_KEY"))]);
+    assert!(status != Some(0) && err.contains("together"), "one key of two: {err}");
+    let site = clients_file(&root);
+    let (status, err) = refused_at_start(&[
+        ("DOOR_SURFACE", "identity"), ("DOOR_OIDC_KEY", get("DOOR_OIDC_KEY")), ("DOOR_OIDC_SUB_KEY", get("DOOR_OIDC_SUB_KEY")), ("DOOR_CLIENTS", site.to_str().unwrap()),
+    ]);
+    assert!(status != Some(0) && err.contains(&format!("{CLIENT:?}")) && err.contains("DOOR_SURFACE=identity"), "a site's client on an identity Door: {err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An identity code dies at its minute, as a site's does (DT-11).
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_an_identity_code_expires_after_its_minute() {
+    let (auth, relay) = (Auth::start(), Relay::start());
+    let env = identity_env(&auth.root.join("oidc"));
+    let mut extra = borrowed(&env);
+    extra.extend([("DOOR_AUTH", auth.url.as_str()), ("DOOR_RELAY", relay.url.as_str())]);
+    let door = Door::start_with(&extra);
+    let http = door.http();
+    let (verifier, challenge) = pkce();
+    let (_, _, redirect) = identity_sign_up(&http, &door, "Grace", id_cb(ID_CLIENT, ID_CALLBACK, &challenge, "n")).await;
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let (s, out) = id_token_for(&http, &door, &exchange_form(&code_of(&redirect), &verifier, ID_CLIENT, ID_CALLBACK)).await;
+    assert_eq!((s, out["error"].as_str()), (400, Some("invalid_grant")), "a code 62 s old");
 }

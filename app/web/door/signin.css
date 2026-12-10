@@ -16,6 +16,9 @@ button:disabled{opacity:.5;cursor:default}
 ol{margin:0;padding:12px 12px 12px 40px;columns:2;column-gap:24px;background:var(--white);border:1px solid var(--rule);border-radius:12px;font-family:var(--mono);font-size:15px;line-height:1.9}
 #status{margin:0;font-size:14px;color:var(--bad)}
 .client{margin:0;font-size:20px;font-weight:600;word-break:break-all}
+/* Log in with WallFlowers: the one line of consent under the wordmark (9 Dec 2026) */
+.for{margin:0;text-align:center;font-size:15px;line-height:1.4;color:var(--ink2);word-break:break-word}
+.for b{color:var(--ink);font-weight:600}
 button.quiet{border:0;background:none;color:var(--ink2);min-height:44px;font-size:15px}
 label{font-size:13px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--ink2)}
 select{font:inherit;font-size:16px;min-height:48px;border-radius:12px;border:1px solid var(--rule);background:var(--white);color:var(--ink);padding:0 14px;width:100%;box-sizing:border-box}

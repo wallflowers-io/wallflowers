@@ -43,13 +43,15 @@ pub const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
 /// What a client's sessions reach: its Site and what they mint there. `account` is
 /// parsed only to be refused: no client reaches the whole account (D-33, O-58; W-76's
-/// scope withdrawn, Software Security: fail closed).
+/// scope withdrawn, Software Security: fail closed). `identity` reaches nothing: Log in with
+/// WallFlowers, an id_token at /oidc/token and no session after it (oidc.rs).
 #[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Reach {
     #[default]
     Site,
     Account,
+    Identity,
 }
 
 /// A client, as its Site would register it.
@@ -108,6 +110,55 @@ pub fn check_homes(clients: &HashMap<String, Client>) -> Result<(), String> {
     Ok(())
 }
 
+/// An identity client names no Site, no home and no slug: it reaches nothing, and its window is
+/// the Door's own. The first that does, by client, is named with the client.
+pub fn check_identity(clients: &HashMap<String, Client>) -> Result<(), String> {
+    let mut ids: Vec<&String> = clients.keys().filter(|id| clients[*id].scope == Reach::Identity).collect();
+    ids.sort();
+    for id in ids {
+        let c = &clients[id];
+        if !c.site.is_empty() || c.home.is_some() || c.slug.is_some() {
+            return Err(format!("{id:?} is an identity client, which names no site, home or slug"));
+        }
+    }
+    Ok(())
+}
+
+/// What a Door admits besides the rules every registration keeps: an identity client only
+/// where it holds the keys an id_token needs, and nothing else where it serves identity alone.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Rules {
+    pub identity_keys: bool,
+    pub identity_only: bool,
+}
+
+impl Rules {
+    pub fn check(&self, clients: &HashMap<String, Client>) -> Result<(), String> {
+        let mut ids: Vec<&String> = clients.keys().collect();
+        ids.sort();
+        for id in ids {
+            let identity = clients[id].scope == Reach::Identity;
+            if identity && !self.identity_keys {
+                return Err(format!("{id:?} is an identity client, and DOOR_OIDC_KEY and DOOR_OIDC_SUB_KEY are not both set"));
+            }
+            if !identity && self.identity_only {
+                return Err(format!("{id:?} is not an identity client, and DOOR_SURFACE=identity serves no other"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An OIDC nonce as this Door holds one: 1 to 128 unreserved characters.
+pub fn nonce_ok(nonce: &str) -> bool {
+    (1..=128).contains(&nonce.len()) && nonce.bytes().all(unreserved)
+}
+
+/// RFC 3986's unreserved characters, which a verifier and a nonce are made of.
+fn unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
 /// A client with no fixed Site is for local work: every callback and origin
 /// http://localhost:<port> or http://127.0.0.1:<port>, exactly as written, and no home and no
 /// slug. The first that is not, by client, is named with the client.
@@ -149,6 +200,7 @@ pub fn parse(text: &str) -> Result<HashMap<String, Client>, String> {
     check_reach(&clients)?;
     check_homes(&clients)?;
     check_wild(&clients)?;
+    check_identity(&clients)?;
     Ok(clients)
 }
 
@@ -180,6 +232,8 @@ pub struct Grants {
     /// Site step's cookie holds.
     picks: Mutex<HashMap<String, Pick>>,
     pub token_life: Duration,
+    /// What this Door admits besides (`ruled`): held at start, and at every reload.
+    rules: Mutex<Rules>,
 }
 
 /// A sign-up taken to continue: what its code is minted from.
@@ -189,6 +243,7 @@ pub struct Continued {
     challenge: String,
     pub state: String,
     pub session: String,
+    pub nonce: String,
 }
 
 /// A sign-up for a site, its account made, waiting for the visitor to keep the words.
@@ -198,6 +253,8 @@ struct Pending {
     challenge: String,
     state: String,
     session: String,
+    /// An identity client's, carried to its code.
+    nonce: String,
     made: Instant,
 }
 
@@ -209,6 +266,18 @@ struct Code {
     made: Instant,
     /// A wild client's: the Site its person chose.
     site: Option<String>,
+    /// An identity client's: who signed in, as its id_token will say.
+    who: Option<Who>,
+}
+
+/// Who an identity code was minted for: what its id_token carries, read when they signed in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who {
+    /// The account's key, 64 lowercase hex.
+    pub pk: String,
+    /// Their name, or empty where the account has none yet.
+    pub name: String,
+    pub nonce: String,
 }
 
 /// A wild client's session, signed in, before its person has chosen the Site.
@@ -264,7 +333,16 @@ impl Grants {
             pending: Mutex::new(HashMap::new()),
             picks: Mutex::new(HashMap::new()),
             token_life,
+            rules: Mutex::new(Rules::default()),
         }
+    }
+
+    /// The registration held to `rules` as well, now and at every reload: one it breaks
+    /// stops the Door at start, as any other bad registration does.
+    pub fn ruled(self, rules: Rules) -> Result<Self, String> {
+        rules.check(&self.registered())?;
+        *self.rules.lock().unwrap() = rules;
+        Ok(self)
     }
 
     /// The registration as it stands: one read, whatever a reload does meanwhile.
@@ -281,7 +359,11 @@ impl Grants {
         if std::mem::replace(&mut *src.seen.lock().unwrap(), now) == now {
             return None;
         }
-        let next = std::fs::read_to_string(&src.path).map_err(|e| e.to_string()).and_then(|t| parse(&t));
+        let rules = *self.rules.lock().unwrap();
+        let next = std::fs::read_to_string(&src.path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| parse(&t))
+            .and_then(|c| rules.check(&c).map(|_| c));
         Some(next.map(|c| {
             let n = c.len();
             self.swap(c);
@@ -300,7 +382,7 @@ impl Grants {
     fn swap(&self, next: HashMap<String, Client>) {
         let before = std::mem::replace(&mut *self.clients.write().unwrap(), Arc::new(next));
         let now = self.registered();
-        let kept = |client: &str| matches!((before.get(client), now.get(client)), (Some(a), Some(b)) if a.site == b.site);
+        let kept = |client: &str| matches!((before.get(client), now.get(client)), (Some(a), Some(b)) if a.site == b.site && a.scope == b.scope);
         self.codes.lock().unwrap().retain(|_, c| kept(&c.client));
         self.pending.lock().unwrap().retain(|_, p| kept(&p.client));
         self.picks.lock().unwrap().retain(|_, p| kept(&p.client));
@@ -347,10 +429,19 @@ impl Grants {
 
     /// A code for a session that has just opened for `client`, to go to `callback`.
     pub fn code(&self, client: &str, callback: &str, challenge: &str, session: &str) -> Result<String, String> {
-        self.mint(client, callback, challenge, session, None)
+        self.mint(client, callback, challenge, session, None, None)
     }
 
-    fn mint(&self, client: &str, callback: &str, challenge: &str, session: &str, site: Option<String>) -> Result<String, String> {
+    /// An identity client's code: who signed in goes with it, to its id_token. Its session is
+    /// held only while the code lives; the sweeper ends it once the code is spent or expired.
+    pub fn code_identity(&self, client: &str, callback: &str, challenge: &str, session: &str, who: Who) -> Result<String, String> {
+        if !nonce_ok(&who.nonce) {
+            return Err("an identity client's sign-in needs a nonce of 1 to 128 unreserved characters".into());
+        }
+        self.mint(client, callback, challenge, session, None, Some(who))
+    }
+
+    fn mint(&self, client: &str, callback: &str, challenge: &str, session: &str, site: Option<String>, who: Option<Who>) -> Result<String, String> {
         if !s256(challenge) {
             return Err("code_challenge is not an S256 challenge".into());
         }
@@ -364,6 +455,7 @@ impl Grants {
                 session: session.into(),
                 made: Instant::now(),
                 site,
+                who,
             },
         );
         Ok(code)
@@ -390,19 +482,27 @@ impl Grants {
 
     /// The code for a choice taken: the chosen Site's, as a fixed client's is its own.
     pub fn code_at(&self, p: &Pick, site: &str) -> Result<String, String> {
-        self.mint(&p.client, &p.callback, &p.challenge, &p.session, Some(site.into()))
+        self.mint(&p.client, &p.callback, &p.challenge, &p.session, Some(site.into()), None)
     }
 
     /// Hold a site's sign-up while its visitor keeps the words: answers the handle the
     /// window continues with. The code waits until then (NC-53).
-    pub fn pend(&self, client: &str, callback: &str, challenge: &str, state: &str, session: &str) -> Result<String, String> {
+    pub fn pend(&self, client: &str, callback: &str, challenge: &str, state: &str, session: &str, nonce: &str) -> Result<String, String> {
         if !s256(challenge) {
             return Err("code_challenge is not an S256 challenge".into());
         }
         let handle = random_hex(32);
         self.pending.lock().unwrap().insert(
             handle.clone(),
-            Pending { client: client.into(), callback: callback.into(), challenge: challenge.into(), state: state.into(), session: session.into(), made: Instant::now() },
+            Pending {
+                client: client.into(),
+                callback: callback.into(),
+                challenge: challenge.into(),
+                state: state.into(),
+                session: session.into(),
+                nonce: nonce.into(),
+                made: Instant::now(),
+            },
         );
         Ok(handle)
     }
@@ -415,12 +515,18 @@ impl Grants {
         if now.saturating_duration_since(p.made) > WORDS_LIFE {
             return Err("the sign-up waited too long; sign in to continue".into());
         }
-        Ok(Continued { client: p.client, callback: p.callback, challenge: p.challenge, state: p.state, session: p.session })
+        Ok(Continued { client: p.client, callback: p.callback, challenge: p.challenge, state: p.state, session: p.session, nonce: p.nonce })
     }
 
     /// The code for a taken sign-up.
     pub fn mint_for(&self, c: &Continued) -> Result<String, String> {
         self.code(&c.client, &c.callback, &c.challenge, &c.session)
+    }
+
+    /// The code for a taken sign-up of an identity client's, for `pk` under `name`.
+    pub fn mint_identity_for(&self, c: &Continued, pk: &str, name: &str) -> Result<String, String> {
+        let who = Who { pk: pk.into(), name: name.into(), nonce: c.nonce.clone() };
+        self.code_identity(&c.client, &c.callback, &c.challenge, &c.session, who)
     }
 
     /// A taken sign-up of a wild client's: its Site step.
@@ -445,20 +551,9 @@ impl Grants {
         callback: &str,
         jkt: String,
     ) -> Result<(String, Token), String> {
-        let c = self.codes.lock().unwrap().remove(code).ok_or("no such code, or it was spent")?;
-        if c.made.elapsed() > CODE_LIFE {
-            return Err("the code has expired".into());
-        }
-        if c.client != client || c.callback != callback {
-            return Err("the code was issued to another client or callback".into());
-        }
-        // RFC 7636 §4.1: 43 to 128 unreserved characters.
-        let unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
-        if !(43..=128).contains(&verifier.len()) || !verifier.bytes().all(unreserved) {
-            return Err("the code_verifier is not 43 to 128 unreserved characters".into());
-        }
-        if B64.encode(Sha256::digest(verifier.as_bytes())) != c.challenge {
-            return Err("the code_verifier does not match the challenge".into());
+        let c = self.spend_code(code, verifier, client, callback)?;
+        if c.who.is_some() {
+            return Err("an identity client's code is spent at /oidc/token".into());
         }
         let site = match self.client(client).map(|c| c.site).ok_or("the client is gone")? {
             wild if wild == WILD => c.site.ok_or("the code names no Site")?,
@@ -468,6 +563,33 @@ impl Grants {
         let t = Token { session: c.session, client: client.into(), site, jkt, expires: Instant::now() + self.token_life };
         self.tokens.lock().unwrap().insert(token.clone(), t.clone());
         Ok((token, t))
+    }
+
+    /// Spend an identity client's code: once, within its minute, by its client, with its
+    /// verifier. Answers who it was minted for, for the id_token; its session is then held by
+    /// nothing, and the sweeper ends it.
+    pub fn redeem_identity(&self, code: &str, verifier: &str, client: &str, callback: &str) -> Result<Who, String> {
+        self.spend_code(code, verifier, client, callback)?.who.ok_or_else(|| "this code is not an identity client's; it is spent at /v2/token".into())
+    }
+
+    /// A code taken, whatever the checks then say, so a failed attempt spends it too; then held
+    /// to its minute, its client and callback, and its verifier (RFC 7636).
+    fn spend_code(&self, code: &str, verifier: &str, client: &str, callback: &str) -> Result<Code, String> {
+        let c = self.codes.lock().unwrap().remove(code).ok_or("no such code, or it was spent")?;
+        if c.made.elapsed() > CODE_LIFE {
+            return Err("the code has expired".into());
+        }
+        if c.client != client || c.callback != callback {
+            return Err("the code was issued to another client or callback".into());
+        }
+        // RFC 7636 §4.1: 43 to 128 unreserved characters.
+        if !(43..=128).contains(&verifier.len()) || !verifier.bytes().all(unreserved) {
+            return Err("the code_verifier is not 43 to 128 unreserved characters".into());
+        }
+        if B64.encode(Sha256::digest(verifier.as_bytes())) != c.challenge {
+            return Err("the code_verifier does not match the challenge".into());
+        }
+        Ok(c)
     }
 
     /// The token a request carries, if its proof holds: live, and proven by the
@@ -658,6 +780,66 @@ mod tests {
         }
     }
 
+    /// Log in with WallFlowers' registration (9 Dec 2026): an identity client names no Site,
+    /// home or slug; it loads only where the Door holds the id_token's keys; and a Door serving
+    /// identity alone loads nothing else. The shipped file loads under exactly those rules.
+    #[test]
+    fn an_identity_client_reaches_nothing_and_needs_the_keys() {
+        let id = |extra: serde_json::Value| {
+            let mut e = serde_json::json!({ "name": "Our Canals", "scope": "identity", "callbacks": ["https://ourcanals.org/auth/callback"], "origins": [], "site": "" });
+            e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            registered(serde_json::json!({ "ourcanals": e }))
+        };
+        assert_eq!(check_identity(&id(serde_json::json!({}))), Ok(()));
+        for extra in [serde_json::json!({ "site": "ab" }), serde_json::json!({ "home": "https://ourcanals.org/x" }), serde_json::json!({ "slug": "canals" })] {
+            assert!(check_identity(&id(extra.clone())).unwrap_err().contains("\"ourcanals\""), "{extra}");
+        }
+        let site = registered(serde_json::json!({ "egregores-echoes.com": { "callbacks": ["https://egregores-echoes.com/cb"], "origins": [], "site": "ab" } }));
+        let keys = Rules { identity_keys: true, identity_only: false };
+        assert!(Rules::default().check(&id(serde_json::json!({}))).unwrap_err().contains("DOOR_OIDC_KEY"), "no keys, no identity client");
+        assert_eq!(keys.check(&id(serde_json::json!({}))), Ok(()));
+        assert_eq!(keys.check(&site), Ok(()), "a full Door keeps its sites");
+        let only = Rules { identity_keys: true, identity_only: true };
+        assert!(only.check(&site).unwrap_err().contains("DOOR_SURFACE=identity"), "identity alone: no site client");
+        let shipped = parse(include_str!("../clients.identity.json")).expect("the shipped identity registration parses");
+        assert_eq!(only.check(&shipped), Ok(()));
+        assert_eq!(shipped["ourcanals"].callbacks, ["https://ourcanals.org/auth/callback", "http://localhost:8787/auth/callback"]);
+    }
+
+    /// An identity code carries who signed in to its id_token, needs a nonce, is spent once at
+    /// /oidc/token and never at /v2/token, and holds its session only while it lives.
+    #[test]
+    fn an_identity_code_is_spent_once_and_only_for_an_id_token() {
+        let g = Grants::load(None, Duration::from_secs(3600));
+        let verifier = "v".repeat(43);
+        let ch = B64.encode(Sha256::digest(verifier.as_bytes()));
+        let cb = "https://ourcanals.org/auth/callback";
+        let who = Who { pk: "ab".repeat(32), name: "Ada".into(), nonce: "n-1".into() };
+        assert!(g.code_identity("ourcanals", cb, &ch, "s0", Who { nonce: String::new(), ..who.clone() }).is_err(), "no nonce, no code");
+        assert!(g.code_identity("ourcanals", cb, &ch, "s0", Who { nonce: "a b".into(), ..who.clone() }).is_err(), "a nonce of unreserved characters only");
+        let code = g.code_identity("ourcanals", cb, &ch, "s1", who.clone()).unwrap();
+        assert!(g.holds("s1"), "held while the code lives");
+        assert_eq!(g.redeem_identity(&code, &verifier, "ourcanals", cb), Ok(who.clone()));
+        assert!(!g.holds("s1"), "spent: held by nothing, and the sweeper ends it");
+        assert!(g.redeem_identity(&code, &verifier, "ourcanals", cb).is_err(), "once");
+
+        let wrong = g.code_identity("ourcanals", cb, &ch, "s2", who.clone()).unwrap();
+        assert!(g.redeem_identity(&wrong, &"w".repeat(43), "ourcanals", cb).unwrap_err().contains("does not match"));
+        assert!(g.redeem_identity(&wrong, &verifier, "ourcanals", cb).is_err(), "a failed attempt spends it too");
+        let other = g.code_identity("ourcanals", cb, &ch, "s3", who.clone()).unwrap();
+        assert!(g.redeem_identity(&other, &verifier, "othersite", cb).unwrap_err().contains("another client"));
+
+        let crossed = g.code_identity("ourcanals", cb, &ch, "s4", who.clone()).unwrap();
+        assert!(g.redeem(&crossed, &verifier, "ourcanals", cb, "jkt".into()).err().unwrap().contains("/oidc/token"), "not at /v2/token");
+        let site = g.code("ourcanals", cb, &ch, "s5").unwrap();
+        assert!(g.redeem_identity(&site, &verifier, "ourcanals", cb).unwrap_err().contains("/v2/token"), "a site's code is not an identity one");
+
+        let h = g.pend("ourcanals", cb, &ch, "st", "s6", "n-2").unwrap();
+        let c = g.take_pending(&h, Instant::now()).unwrap();
+        let late = g.mint_identity_for(&c, &who.pk, "Ada").unwrap();
+        assert_eq!(g.redeem_identity(&late, &verifier, "ourcanals", cb).map(|w| w.nonce), Ok("n-2".into()), "a sign-up's nonce rides its pending to the code");
+    }
+
     fn challenge() -> String {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32])
     }
@@ -667,7 +849,7 @@ mod tests {
     #[test]
     fn a_sign_up_continues_after_five_minutes_over_the_words() {
         let g = Grants::load(None, Duration::from_secs(3600));
-        let h = g.pend("site.example", "https://site.example/cb", &challenge(), "st", "sess").unwrap();
+        let h = g.pend("site.example", "https://site.example/cb", &challenge(), "st", "sess", "").unwrap();
         assert!(g.holds("sess") && g.pending("sess"), "the session is held, and exempt from idle, while the words are kept");
         let later = Instant::now() + Duration::from_secs(5 * 60);
         let c = g.take_pending(&h, later).expect("five minutes over the words, and it continues");
@@ -675,7 +857,7 @@ mod tests {
         g.mint_for(&c).expect("the code, minted now");
         assert!(g.holds("sess") && !g.pending("sess"), "held now by its code, and idle again");
         assert!(g.take_pending(&h, later).is_err(), "a sign-up continues once");
-        let h2 = g.pend("site.example", "https://site.example/cb", &challenge(), "st", "sess2").unwrap();
+        let h2 = g.pend("site.example", "https://site.example/cb", &challenge(), "st", "sess2", "").unwrap();
         assert!(
             g.take_pending(&h2, Instant::now() + WORDS_LIFE + Duration::from_secs(1)).is_err(),
             "not past WORDS_LIFE"
